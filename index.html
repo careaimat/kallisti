@@ -3263,7 +3263,7 @@
     <div class="p2-board">
       <header class="p2-topbar">
         <div class="p2-brand">
-          <h1 class="p2-title">Καλλίστῃ · 18.12</h1>
+          <h1 class="p2-title">Happy Birthday · 18.12</h1>
           <span class="p2-subtitle">Smuggled past the gates of Troy</span>
         </div>
         <div class="p2-top-actions">
@@ -4429,10 +4429,10 @@
     const now = Date.now();
     const candidates = [];
 
-    // 1. Pinned Dec 18 Birthday
+    // 1. Pinned Dec 18 Birthday (until midnight Dec 18 starts, then rolls to next event)
     const bStart = Date.parse(BDAY_DATE + "T00:00:00" + TZ_OFFSET);
     const bEnd = Date.parse(BDAY_DATE + "T23:59:59" + TZ_OFFSET);
-    if (!isNaN(bStart) && bEnd > now) {
+    if (!isNaN(bStart) && bStart > now) {
       candidates.push({
         date: BDAY_DATE,
         title: P2_DATA.calendar.birthday_title || "Your Birthday",
