@@ -6,8 +6,8 @@
 <meta name="robots" content="noindex, nofollow" />
 <title>Καλλίστῃ — Troy, 18.12</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23101526'/%3E%3Cpath d='M16 4 Q19 13 28 16 Q19 19 16 28 Q13 19 4 16 Q13 13 16 4 Z' fill='%23F7D08A'/%3E%3C/svg%3E" />
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 <style>
   * {
     box-sizing: border-box;
@@ -4727,16 +4727,48 @@
     }
   });
 
+  // ===== SHEET ACCESS KEY (kept on this phone; handed out once the spider's name is accepted) =====
+  const ACCESS_STORE = "shared_calendar_key_v1";
+  const SPIDER_STORE = "kallisti_unlock_key_v1";
+  let accessMemo = "";
+  function readStore(k) { try { return localStorage.getItem(k) || ""; } catch (_) { return ""; } }
+  function getAccessKey() { return accessMemo || readStore(ACCESS_STORE); }
+  function keepAccessKey(k) { accessMemo = k; try { localStorage.setItem(ACCESS_STORE, k); } catch (_) {} }
+  async function sheetPost(payload) {
+    const key = getAccessKey();
+    const res = await fetch(APPS_SCRIPT_URL, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(key ? Object.assign({}, payload, { access_key: key }) : payload),
+    });
+    return res.json();
+  }
+  // Returns "ok", "wrong" or "wait"
+  async function askForAccess(name) {
+    const data = await sheetPost({ action: "kallisti_unlock", key: name });
+    if (data && data.ok) { if (data.access_key) keepAccessKey(data.access_key); return "ok"; }
+    return data && data.error === "too_many" ? "wait" : "wrong";
+  }
+  async function sheetCall(payload) {
+    let data = await sheetPost(payload);
+    if (data && data.error === "locked" && readStore(SPIDER_STORE) && (await askForAccess(readStore(SPIDER_STORE))) === "ok") data = await sheetPost(payload);
+    return data;
+  }
+  async function sheetLoad(action, query) {
+    if (!getAccessKey()) {
+      const data = await (await fetch(APPS_SCRIPT_URL + query)).json();
+      if (!data || data.error !== "locked") return data;
+    }
+    const data = await sheetCall({ action: action });
+    if (data && data.error === "Unknown action") return (await fetch(APPS_SCRIPT_URL + query)).json();   // backend not updated yet
+    return data;
+  }
+
   async function syncPost(payload) {
     if (!APPS_SCRIPT_URL || isDemoMode) return;
     try {
       setSyncLabel("Saving...");
-      const res = await fetch(APPS_SCRIPT_URL, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
+      const data = await sheetCall(payload);
       setSyncLabel(data && data.ok ? "Synced" : "Saved locally");
     } catch (_) {
       setSyncLabel("Saved locally");
@@ -4746,8 +4778,7 @@
   async function syncPull() {
     if (!APPS_SCRIPT_URL || isDemoMode) return;
     try {
-      const res = await fetch(APPS_SCRIPT_URL);
-      const data = await res.json();
+      const data = await sheetLoad("list", "");
       if (data && data.ok && Array.isArray(data.events)) {
         calendarEvents = data.events;
         saveLocalEvents(calendarEvents);
@@ -5618,12 +5649,9 @@
 
   async function requestKallistiUnlock(keyStr) {
     if (!APPS_SCRIPT_URL) throw new Error("no_backend");
-    const res = await fetch(APPS_SCRIPT_URL, {
-      method: "POST",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({ action: "kallisti_unlock", key: keyStr }),
-    });
-    return res.json();
+    const data = await sheetPost({ action: "kallisti_unlock", key: keyStr });
+    if (data && data.ok && data.access_key) keepAccessKey(data.access_key);
+    return data;
   }
 
   function applyDemoUnlock() {
@@ -5671,7 +5699,7 @@
           syncPull();
           return;
         }
-        try { localStorage.removeItem(UNLOCK_KEY); } catch (_) {}
+        if (data && data.error === "wrong_key") { try { localStorage.removeItem(UNLOCK_KEY); } catch (_) {} }
       } catch (_) {
       } finally {
         if (unlockGate) unlockGate.classList.remove("is-checking");
@@ -5700,7 +5728,7 @@
           hydrateUnlockedData(data.places, data.content);
           syncPull();
         } else {
-          if (unlockError) unlockError.textContent = "Not quite that spider — try another spelling.";
+          if (unlockError) unlockError.textContent = data && data.error === "too_many" ? "Too many tries for now. Please come back in an hour." : "Not quite that spider — try another spelling.";
           if (unlockInput) {
             unlockInput.select();
             unlockInput.focus();
