@@ -4764,32 +4764,116 @@
     return data;
   }
 
-  async function syncPost(payload) {
-    if (!APPS_SCRIPT_URL || isDemoMode) return;
+  // ===== UNSENT CHANGES =====
+  // Kept on this phone until the Sheet confirms them. Same list, format and lock as The Calendar, so either page can send them.
+  const QUEUE_KEY = "shared_calendar_pending_v1";
+  const canSync = Boolean(APPS_SCRIPT_URL) && !isDemoMode;
+  let queueMemo = null;   // used only when this browser refuses to store
+  function readQueue() {
+    if (!canSync) return [];
+    if (queueMemo) return queueMemo;
     try {
+      const arr = JSON.parse(localStorage.getItem(QUEUE_KEY));
+      return Array.isArray(arr) ? arr.filter((o) => o && o.id) : [];
+    } catch (_) { return []; }
+  }
+  function writeQueue(list) {
+    try { localStorage.setItem(QUEUE_KEY, JSON.stringify(list)); queueMemo = null; } catch (_) { queueMemo = list; }
+  }
+  function dequeue(op, id) { writeQueue(readQueue().filter((o) => !(o.op === op && o.id === id))); }
+  function isUndoable(o) { return Boolean(o) && o.op === "delete" && o.after > Date.now(); }   // The Calendar still offers Undo
+  // What is shown = the Sheet's list + unsent adds - unsent deletes
+  function withUnsent(list) {
+    const queue = readQueue();
+    const gone = new Set(queue.filter((o) => o.op === "delete").map((o) => o.id));
+    const have = new Set(list.map((ev) => ev.id));
+    const adds = queue.filter((o) => o.op === "add" && o.event && !have.has(o.id)).map((o) => o.event);
+    return list.concat(adds).filter((ev) => !gone.has(ev.id));
+  }
+  function inTime(promise) {   // a request that hangs must not hold up the rest
+    let timer = 0;
+    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), 30000); });
+    return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+  }
+
+  // Returns "ok", "refused" (the Sheet answered, but not with a list) or "failed"
+  async function pullEvents(alone) {
+    let data;
+    try { data = await inTime(sheetLoad("list", "")); } catch (_) { return "failed"; }
+    if (!data || !data.ok || !Array.isArray(data.events)) return "refused";
+    const ids = new Set(data.events.map((ev) => ev.id));
+    const queue = readQueue();
+    const waitingAdd = new Set(queue.filter((o) => o.op === "add").map((o) => o.id));
+    const left = queue.filter((o) => o.op === "add" ? !ids.has(o.id) : (!alone || ids.has(o.id) || waitingAdd.has(o.id)));
+    if (left.length !== queue.length) writeQueue(left);
+    calendarEvents = withUnsent(data.events);
+    saveLocalEvents(calendarEvents);
+    updateCountdown(true);
+    renderCalendar();
+    if (activeDayKey) renderDayModalEvents();
+    return "ok";
+  }
+
+  async function sendUnsent(fresh) {
+    const refused = new Set();
+    for (;;) {
+      const queue = readQueue();
+      const delOf = (id) => queue.find((o) => o.op === "delete" && o.id === id);
+      const op = queue.find((o) => !refused.has(o.op + o.id) && !isUndoable(o.op === "add" ? delOf(o.id) : o));
+      if (!op) return;
+      if (op.op === "add" && delOf(op.id)) {   // deleted here before it was confirmed
+        dequeue("add", op.id);
+        if (!op.tries) dequeue("delete", op.id);
+        continue;
+      }
+      if (op.op === "add" && op.tries && !fresh) {   // the first try may have arrived: look before sending again
+        if ((await pullEvents(true)) !== "ok") return;
+        fresh = true;
+        continue;
+      }
       setSyncLabel("Saving...");
-      const data = await sheetCall(payload);
-      setSyncLabel(data && data.ok ? "Synced" : "Saved locally");
-    } catch (_) {
-      setSyncLabel("Saved locally");
+      if (op.op === "add") writeQueue(readQueue().map((o) => o.op === "add" && o.id === op.id ? Object.assign({}, o, { tries: (o.tries || 0) + 1 }) : o));
+      let data;
+      try {
+        data = await inTime(sheetCall(op.op === "add" ? { action: "add", event: op.event } : { action: "delete", id: op.id }));
+      } catch (_) { return; }
+      if (data && data.ok) dequeue(op.op, op.id);
+      else if (data && data.error !== "locked") refused.add(op.op + op.id);
+      else return;
     }
   }
 
-  async function syncPull() {
-    if (!APPS_SCRIPT_URL || isDemoMode) return;
+  let syncRunning = false, syncAgain = 0, syncRetry = 0, syncWait = 30000;
+  async function runSync(full) {
+    if (!canSync) return;
+    if (syncRunning) { syncAgain = Math.max(syncAgain, full ? 2 : 1); return; }
+    syncRunning = true;
+    clearTimeout(syncRetry);
+    const job = async (lock) => {
+      const alone = lock !== null;   // otherwise another open tab is sending
+      const pulled = full ? await pullEvents(alone) : "ok";
+      if (alone && pulled === "ok") await sendUnsent(full);
+      const left = readQueue().filter((o) => !isUndoable(o)).length;
+      if (left) setSyncLabel("Saved locally");
+      else if (pulled === "ok") setSyncLabel("Synced");
+      else if (pulled === "failed") setSyncLabel("Local cache");
+      syncWait = left ? Math.min(syncWait * 2, 480000) : 30000;
+      if (left && pulled !== "refused") syncRetry = setTimeout(() => { if (!document.hidden) runSync(true); }, syncWait / 2);
+    };
     try {
-      const data = await sheetLoad("list", "");
-      if (data && data.ok && Array.isArray(data.events)) {
-        calendarEvents = data.events;
-        saveLocalEvents(calendarEvents);
-        updateCountdown(true);
-        renderCalendar();
-        if (activeDayKey) renderDayModalEvents();
-        setSyncLabel("Synced");
-      }
+      if (navigator.locks) await navigator.locks.request("shared_calendar_sync", { ifAvailable: true }, job);
+      else await job();
     } catch (_) {
       setSyncLabel("Local cache");
     }
+    syncRunning = false;
+    if (syncAgain) { const f = syncAgain === 2; syncAgain = 0; runSync(f); }
+  }
+  function syncPull() { return runSync(true); }
+  function syncPost(op) {
+    if (!canSync) return;
+    writeQueue(readQueue().concat(op));
+    return runSync(false);
   }
 
   if (dayForm) {
@@ -4819,7 +4903,7 @@
       updateCountdown(true);
       renderCalendar();
       closeDayModal();
-      syncPost({ action: "add", event: newEv });
+      syncPost({ op: "add", id: newEv.id, event: newEv, tries: 0 });
     });
   }
 
@@ -4833,14 +4917,16 @@
       updateCountdown(true);
       renderCalendar();
       renderDayModalEvents();
-      await syncPost({ action: "delete", id: delId });
+      await syncPost({ op: "delete", id: delId, after: 0 });
     });
   }
 
+  calendarEvents = withUnsent(calendarEvents);
   updateCountdown(true);
   renderCalendar();
   setInterval(() => updateCountdown(false), 1000);
   syncPull();
+  window.addEventListener("online", syncPull);
   document.addEventListener("visibilitychange", () => {
     if (typeof syncSnowLoop === "function") syncSnowLoop();
     if (!document.hidden) syncPull();
